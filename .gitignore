@@ -1,0 +1,20 @@
+# AWS credentials & private docs (NEVER commit)
+Gujranwala_accessKeys.csv
+Gujranwala_credentials.csv
+Haryana_Sensors_API_Quick_Reference.docx
+.env
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node / Vite frontend
+web/node_modules/
+web/dist/
+web/.env.local
+*.tsbuildinfo
+*.log
