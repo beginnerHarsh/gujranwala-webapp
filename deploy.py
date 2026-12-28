@@ -112,6 +112,7 @@ def ensure_iam_role(session, table_arn: str) -> str:
                     "dynamodb:PutItem",
                     "dynamodb:UpdateItem",
                     "dynamodb:DescribeTable",
+                    "dynamodb:Query",
                 ],
                 "Resource": [table_arn, f"{table_arn}/index/*"],
             }
@@ -142,16 +143,29 @@ def ensure_lambda_function(session, role_arn: str) -> str:
     """Create or update the HaryanaSensorsIngest Lambda function."""
     lam = session.client("lambda")
     zip_bytes = build_lambda_zip()
+
+    api_key = DEFAULT_API_KEY
+    existing_cfg = None
+    try:
+        existing_cfg = lam.get_function_configuration(FunctionName=FUNCTION_NAME)
+        if not api_key:
+            api_key = (existing_cfg.get("Environment") or {}).get("Variables", {}).get("API_KEY", "")
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ResourceNotFoundException":
+            raise
+
+    if not api_key:
+        raise RuntimeError("API_KEY is not set. Set HARYANA_API_KEY environment variable before deploying.")
+
     env_vars = {
         "TABLE_NAME": DEFAULT_TABLE_NAME,
         "API_BASE_URL": DEFAULT_API_BASE_URL,
-        "API_KEY": DEFAULT_API_KEY,
+        "API_KEY": api_key,
         "DEVICE_IDS": ",".join(DEFAULT_DEVICE_IDS),
         "MAX_WORKERS": "5",
     }
 
-    try:
-        lam.get_function(FunctionName=FUNCTION_NAME)
+    if existing_cfg is not None:
         print(f"[Lambda] Updating code & config for '{FUNCTION_NAME}'...")
         lam.update_function_code(FunctionName=FUNCTION_NAME, ZipFile=zip_bytes)
         lam.get_waiter("function_updated_v2").wait(FunctionName=FUNCTION_NAME)
@@ -166,9 +180,6 @@ def ensure_lambda_function(session, role_arn: str) -> str:
         )
         lam.get_waiter("function_updated_v2").wait(FunctionName=FUNCTION_NAME)
         return resp["FunctionArn"]
-    except ClientError as exc:
-        if exc.response["Error"]["Code"] != "ResourceNotFoundException":
-            raise
 
     print(f"[Lambda] Creating function '{FUNCTION_NAME}'...")
     resp = lam.create_function(

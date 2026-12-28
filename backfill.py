@@ -58,6 +58,7 @@ def main() -> int:
     parser.add_argument("--region", default=DEFAULT_REGION, help="AWS region (default: ap-south-1)")
     parser.add_argument("--workers", type=int, default=5, help="Concurrent API workers (default: 5)")
     parser.add_argument("--keys-csv", default=DEFAULT_KEYS_CSV, help="Path to AWS accessKeys CSV")
+    parser.add_argument("--force", action="store_true", help="Overwrite existing rows instead of incremental sync")
     args = parser.parse_args()
 
     start_dt = parse_dd_mm_yyyy(args.startdate)
@@ -87,10 +88,12 @@ def main() -> int:
             api_base_url=DEFAULT_API_BASE_URL,
             api_key=DEFAULT_API_KEY,
             max_workers=args.workers,
+            incremental=not args.force,
         )
         total_written += summary["records_written"]
         print(
             f"[{date_str}] written={summary['records_written']} "
+            f"skipped={summary['records_skipped_existing']} "
             f"no_data={len(summary['no_data_devices'])} "
             f"failed={len(summary['failed_devices'])}"
         )

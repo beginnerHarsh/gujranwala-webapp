@@ -18,6 +18,7 @@ import urllib.parse
 import urllib.request
 
 import boto3
+from boto3.dynamodb.conditions import Key
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -55,6 +56,11 @@ def format_api_date(dt: datetime) -> str:
     return f"{dt.day}-{dt.month}-{dt.year}"
 
 
+def api_date_to_iso(date_str: str) -> str:
+    """Convert D-M-YYYY or DD-MM-YYYY to YYYY-MM-DD."""
+    return datetime.strptime(date_str.strip(), "%d-%m-%Y").strftime("%Y-%m-%d")
+
+
 def parse_csv_value(field_name: str, raw_value: str | None) -> Any:
     """Convert raw CSV field into DynamoDB-safe str or Decimal; return None if empty."""
     if raw_value is None:
@@ -81,6 +87,27 @@ def parse_csv_value(field_name: str, raw_value: str | None) -> Any:
         return Decimal(str(rounded))
     except InvalidOperation:
         return val
+
+
+def get_latest_timestamp_for_range(
+    table: Any,
+    device_id: str,
+    start_iso: str,
+    end_iso: str,
+) -> str | None:
+    """Return the latest saved TimeStamp for device_id within [start_iso, end_iso]."""
+    resp = table.query(
+        KeyConditionExpression=Key("DeviceId").eq(device_id)
+        & Key("TimeStamp").between(f"{start_iso} 00:00:00", f"{end_iso} 23:59:59"),
+        ScanIndexForward=False,
+        Limit=1,
+        ProjectionExpression="#ts",
+        ExpressionAttributeNames={"#ts": "TimeStamp"},
+    )
+    items = resp.get("Items", [])
+    if not items:
+        return None
+    return str(items[0]["TimeStamp"])
 
 
 def fetch_device_records(
@@ -155,6 +182,42 @@ def fetch_device_records(
     return records
 
 
+def _fetch_device_incremental(
+    table: Any,
+    device_id: str,
+    startdate: str,
+    enddate: str,
+    start_iso: str,
+    end_iso: str,
+    api_base_url: str,
+    api_key: str,
+    ingested_at: str,
+    incremental: bool,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Fetch CSV rows for a device and filter out records already in DynamoDB."""
+    rows = fetch_device_records(
+        device_id=device_id,
+        startdate=startdate,
+        enddate=enddate,
+        api_base_url=api_base_url,
+        api_key=api_key,
+        ingested_at=ingested_at,
+    )
+    if not rows:
+        return [], 0, True
+
+    if not incremental:
+        return rows, 0, False
+
+    latest_ts = get_latest_timestamp_for_range(table, device_id, start_iso, end_iso)
+    if not latest_ts:
+        return rows, 0, False
+
+    new_rows = [r for r in rows if str(r["TimeStamp"]) > latest_ts]
+    skipped = len(rows) - len(new_rows)
+    return new_rows, skipped, False
+
+
 def write_records_to_dynamodb(table: Any, records: list[dict[str, Any]]) -> int:
     """Batch-write records to DynamoDB, deduplicating by primary key within the batch."""
     if not records:
@@ -176,33 +239,43 @@ def ingest_date_range(
     api_base_url: str = DEFAULT_API_BASE_URL,
     api_key: str = DEFAULT_API_KEY,
     max_workers: int = 5,
+    incremental: bool = True,
 ) -> dict[str, Any]:
-    """Fetch all specified devices for [startdate, enddate] and write to DynamoDB."""
+    """Fetch all specified devices for [startdate, enddate] and write new rows to DynamoDB."""
     ingested_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    start_iso = api_date_to_iso(startdate)
+    end_iso = api_date_to_iso(enddate)
+
     all_records: list[dict[str, Any]] = []
     no_data_devices: list[str] = []
     failed_devices: dict[str, str] = {}
+    total_skipped = 0
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         future_map = {
             executor.submit(
-                fetch_device_records,
+                _fetch_device_incremental,
+                table,
                 dev_id,
                 startdate,
                 enddate,
+                start_iso,
+                end_iso,
                 api_base_url,
                 api_key,
                 ingested_at,
+                incremental,
             ): dev_id
             for dev_id in device_ids
         }
         for future in as_completed(future_map):
             dev_id = future_map[future]
             try:
-                rows = future.result()
-                if not rows:
+                rows, skipped, had_no_data = future.result()
+                total_skipped += skipped
+                if had_no_data:
                     no_data_devices.append(dev_id)
-                else:
+                elif rows:
                     all_records.extend(rows)
             except Exception as exc:  # noqa: BLE001
                 failed_devices[dev_id] = f"{type(exc).__name__}: {exc}"
@@ -212,8 +285,10 @@ def ingest_date_range(
     return {
         "startdate": startdate,
         "enddate": enddate,
+        "incremental": incremental,
         "devices_requested": len(device_ids),
         "records_written": written,
+        "records_skipped_existing": total_skipped,
         "no_data_devices": sorted(no_data_devices),
         "failed_devices": failed_devices,
     }
@@ -254,6 +329,7 @@ def lambda_handler(event: dict[str, Any] | None, context: Any) -> dict[str, Any]
     api_base_url = os.environ.get("API_BASE_URL", DEFAULT_API_BASE_URL)
     api_key = os.environ.get("API_KEY", DEFAULT_API_KEY)
     max_workers = int(os.environ.get("MAX_WORKERS", "5"))
+    incremental = not bool(event.get("force", False))
 
     device_ids = _resolve_device_ids(event)
     windows = _resolve_date_windows(event)
@@ -263,6 +339,7 @@ def lambda_handler(event: dict[str, Any] | None, context: Any) -> dict[str, Any]
 
     results = []
     total_written = 0
+    total_skipped = 0
     total_failures = 0
 
     for startdate, enddate in windows:
@@ -274,15 +351,19 @@ def lambda_handler(event: dict[str, Any] | None, context: Any) -> dict[str, Any]
             api_base_url=api_base_url,
             api_key=api_key,
             max_workers=max_workers,
+            incremental=incremental,
         )
         results.append(summary)
         total_written += summary["records_written"]
+        total_skipped += summary["records_skipped_existing"]
         total_failures += len(summary["failed_devices"])
 
     response = {
         "table_name": table_name,
         "region": region,
+        "incremental": incremental,
         "total_records_written": total_written,
+        "total_records_skipped_existing": total_skipped,
         "total_failed_device_calls": total_failures,
         "windows": results,
     }
