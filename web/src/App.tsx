@@ -205,7 +205,10 @@ export default function App() {
       <div className="floating-dropdown-left">
         <button
           className={`dropdown-trigger glass-panel ${stationsOpen ? "is-open" : ""}`}
-          onClick={() => setStationsOpen((v) => !v)}
+          onClick={() => {
+            setStationsOpen((v) => !v);
+            setSnapshotOpen(false);
+          }}
           aria-expanded={stationsOpen}
         >
           <span className="dd-trigger-left">
@@ -301,7 +304,10 @@ export default function App() {
         <div className="floating-dropdown-right">
           <button
             className={`dropdown-trigger glass-panel ${snapshotOpen ? "is-open" : ""}`}
-            onClick={() => setSnapshotOpen((v) => !v)}
+            onClick={() => {
+              setSnapshotOpen((v) => !v);
+              setStationsOpen(false);
+            }}
             aria-expanded={snapshotOpen}
           >
             <span className="dd-trigger-left">

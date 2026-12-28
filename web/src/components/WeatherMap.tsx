@@ -202,6 +202,10 @@ export const WeatherMap: React.FC<WeatherMapProps> = ({
         const projected = map.project(latLng, targetZoom);
         const offsetPoint = projected.add([210, 0]);
         flyCenter = map.unproject(offsetPoint, targetZoom);
+      } else if (window.innerWidth <= 768) {
+        const projected = map.project(latLng, targetZoom);
+        const offsetPoint = projected.add([0, 150]);
+        flyCenter = map.unproject(offsetPoint, targetZoom);
       }
 
       map.flyTo(flyCenter, targetZoom, {
