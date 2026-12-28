@@ -89,25 +89,30 @@ def parse_csv_value(field_name: str, raw_value: str | None) -> Any:
         return val
 
 
-def get_latest_timestamp_for_range(
+def get_existing_timestamps_for_range(
     table: Any,
     device_id: str,
     start_iso: str,
     end_iso: str,
-) -> str | None:
-    """Return the latest saved TimeStamp for device_id within [start_iso, end_iso]."""
-    resp = table.query(
-        KeyConditionExpression=Key("DeviceId").eq(device_id)
+) -> set[str]:
+    """Return all saved TimeStamp strings for device_id within [start_iso, end_iso]."""
+    timestamps: set[str] = set()
+    kwargs: dict[str, Any] = {
+        "KeyConditionExpression": Key("DeviceId").eq(device_id)
         & Key("TimeStamp").between(f"{start_iso} 00:00:00", f"{end_iso} 23:59:59"),
-        ScanIndexForward=False,
-        Limit=1,
-        ProjectionExpression="#ts",
-        ExpressionAttributeNames={"#ts": "TimeStamp"},
-    )
-    items = resp.get("Items", [])
-    if not items:
-        return None
-    return str(items[0]["TimeStamp"])
+        "ProjectionExpression": "#ts",
+        "ExpressionAttributeNames": {"#ts": "TimeStamp"},
+    }
+    while True:
+        resp = table.query(**kwargs)
+        for item in resp.get("Items", []):
+            ts = item.get("TimeStamp")
+            if ts is not None:
+                timestamps.add(str(ts))
+        if "LastEvaluatedKey" not in resp:
+            break
+        kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+    return timestamps
 
 
 def fetch_device_records(
@@ -209,11 +214,11 @@ def _fetch_device_incremental(
     if not incremental:
         return rows, 0, False
 
-    latest_ts = get_latest_timestamp_for_range(table, device_id, start_iso, end_iso)
-    if not latest_ts:
+    existing_ts = get_existing_timestamps_for_range(table, device_id, start_iso, end_iso)
+    if not existing_ts:
         return rows, 0, False
 
-    new_rows = [r for r in rows if str(r["TimeStamp"]) > latest_ts]
+    new_rows = [r for r in rows if str(r["TimeStamp"]) not in existing_ts]
     skipped = len(rows) - len(new_rows)
     return new_rows, skipped, False
 
